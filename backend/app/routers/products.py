@@ -4,7 +4,7 @@ from typing import Literal
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
@@ -12,6 +12,7 @@ from ..auth import CurrentUser, user_if_member
 from ..barcode import MAX_LEN, MIN_LEN, is_valid_length, normalize_barcode
 from ..db import get_engine
 from ..deps import get_dictionary
+from ..services import user_products as up
 from ..services.check import build_result
 from ..services.members import NO_ALLERGENS_BODY, get_member, member_problem
 from ..services.profile import get_profile_codes
@@ -19,33 +20,71 @@ from ..services.search import LIMIT, build_where, parse_query
 
 router = APIRouter(prefix="/products", tags=["products"])
 
-# F-03: C005 -> I2570 순서. 같은 바코드에 품목보고번호가 여러 개일 수 있어 limit 1
-LOOKUP_SQL = text("""
-    select b.barcode, b.source, b.report_no, b.product_name, b.maker_name, b.food_type,
-           b.industry, b.shelf_life_text,
-           (b.end_dt is not null or b.clsbiz_dt is not null) as discontinued,
-           (p.raw_material is not null) as has_raw_material
-    from barcodes b
-    left join product_reports p on p.report_no = b.report_no
-    where b.barcode = :barcode
-    order by case b.source when 'C005' then 0 else 1 end
-    limit 1
-""")
-
 
 @router.get("/barcode/{barcode}")
 def lookup_by_barcode(barcode: str):
+    """바코드 조회. 공공데이터(원재료 있음) -> OCR 등록 제품 -> 공공데이터(원재료 없음) 순서로 찾는다.
+    data_source 로 출처를 구분한다: public | user_ocr"""
     normalized = normalize_barcode(barcode)
     if not is_valid_length(normalized):
         raise HTTPException(status_code=422,
                             detail=f"바코드는 숫자 {MIN_LEN}~{MAX_LEN}자리여야 합니다.")
     with get_engine().connect() as conn:
-        row = conn.execute(LOOKUP_SQL, {"barcode": normalized}).mappings().first()
-    if row is None:
-        # 미조회는 에러가 아니라 정상 분기: 프론트가 제품명 검색으로 넘어간다
-        return JSONResponse(status_code=404,
-                            content={"barcode": normalized, "fallback": "search_by_name"})
-    return dict(row)
+        public = up.find_public(conn, normalized)
+        user_row = None if (public and public["has_raw_material"]) else up.find_user_by_barcode(conn, normalized)
+    if user_row is not None:
+        return {"barcode": user_row["barcode"], "source": "USER_OCR", "data_source": "user_ocr",
+                "report_no": None, "user_product_id": user_row["id"], "product_name": user_row["product_name"],
+                "maker_name": None, "food_type": None, "industry": None, "shelf_life_text": None,
+                "discontinued": None, "has_raw_material": True}
+    if public is None:
+        # 미조회는 에러가 아니라 정상 분기: 프론트가 제품명 검색 또는 성분표 촬영(OCR)으로 넘어간다
+        return JSONResponse(status_code=404, content={
+            "barcode": normalized, "fallback": "search_by_name", "can_register_by_ocr": True})
+    return {**public, "data_source": "public", "user_product_id": None}
+
+
+def _resolve_allergens(conn, member_id: uuid.UUID | None, user: CurrentUser | None):
+    if member_id is None:
+        selected = get_profile_codes(conn)
+        if not selected:
+            return None, None, JSONResponse(status_code=400, content={
+                "detail": "알레르겐 프로필을 먼저 설정하세요.", "action": "set_profile"})
+        return selected, None, None
+    member = get_member(conn, user.id, member_id, get_dictionary().names)
+    problem = member_problem(member)
+    if problem is not None:
+        return None, None, problem
+    return member["codes"], member, None
+
+
+@router.get("/user/{user_product_id}/judge")
+def judge_user_product(user_product_id: int, member_id: uuid.UUID | None = None,
+                       user: CurrentUser | None = Depends(user_if_member)):
+    """OCR 로 등록한 제품의 판정. 응답 모양은 /products/{report_no}/judge 와 같고 ocr 필드가 더 있다.
+    member_id 는 선택: 주면 토큰이 필요하고 내 구성원의 알레르겐으로 판정한다."""
+    with get_engine().connect() as conn:
+        selected, member, err = _resolve_allergens(conn, member_id, user)
+        if err is not None:
+            return err
+        row = up.find_user_by_id(conn, user_product_id)
+        if row is None:
+            return JSONResponse(status_code=404, content={"detail": "등록된 제품을 찾을 수 없습니다."})
+        try:
+            return up.build_user_result(row, selected, get_dictionary(), member)
+        except ValueError:
+            if member is None:
+                raise
+            return JSONResponse(status_code=400, content=NO_ALLERGENS_BODY)
+
+
+@router.delete("/user/{user_product_id}", status_code=204)
+def delete_user_product(user_product_id: int):
+    """잘못 등록된 OCR 제품 삭제 (이력은 남고 연결만 끊긴다). 삭제 후 같은 바코드로 다시 촬영하면 새로 등록된다."""
+    with get_engine().begin() as conn:
+        if not up.delete_user(conn, user_product_id):
+            return JSONResponse(status_code=404, content={"detail": "등록된 제품을 찾을 수 없습니다."})
+    return Response(status_code=204)
 
 
 @router.get("/{report_no}/judge")
@@ -57,18 +96,9 @@ def judge_product(report_no: str, barcode: str | None = None, member_id: uuid.UU
     남의 구성원이거나 없으면 404, 구성원의 코드가 비어 있으면 400 + {"action": "set_allergens"}."""
     bc = normalize_barcode(barcode) if barcode else None
     with get_engine().connect() as conn:
-        member = None
-        if member_id is None:
-            selected = get_profile_codes(conn)
-            if not selected:
-                return JSONResponse(status_code=400, content={
-                    "detail": "알레르겐 프로필을 먼저 설정하세요.", "action": "set_profile"})
-        else:
-            member = get_member(conn, user.id, member_id, get_dictionary().names)
-            problem = member_problem(member)
-            if problem is not None:
-                return problem
-            selected = member["codes"]
+        selected, member, err = _resolve_allergens(conn, member_id, user)
+        if err is not None:
+            return err
         try:
             result = build_result(conn, report_no, bc, selected, get_dictionary(), member)
         except ValueError:
