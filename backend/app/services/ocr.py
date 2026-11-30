@@ -50,7 +50,8 @@ def _prompt(names: dict[str, str]) -> str:
         "3. 아래 알레르겐 코드 중, 원재료에 들어 있거나 들어 있을 가능성이 높은 것을 고른다(allergens). "
         "각 항목에는 근거가 된 원재료 글자를 evidence 에 짧게 적는다. "
         "예: '난백분'은 EGG, '유당'은 MILK, '밀가루'는 WHEAT. 확신이 없으면 고르지 않는다.\n"
-        "4. '~를 사용한 제품과 같은 제조시설에서 제조' 같은 교차오염 주의 문구에 나온 코드는 "
+        "4. 사진에 제품명이 보이면 product_name 에 적고, 보이지 않으면 빈 문자열로 둔다.\n"
+        "5. '~를 사용한 제품과 같은 제조시설에서 제조' 같은 교차오염 주의 문구에 나온 코드는 "
         "allergens 가 아니라 may_contain 에 넣는다.\n\n"
         f"사용 가능한 코드(이 목록 밖의 값은 쓰지 마라):\n{table}\n"
     )
@@ -65,9 +66,10 @@ def _schema(codes: list[str]) -> dict:
             "schema": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["is_ingredient_label", "ingredients_text", "allergens", "may_contain"],
+                "required": ["is_ingredient_label", "product_name", "ingredients_text", "allergens", "may_contain"],
                 "properties": {
                     "is_ingredient_label": {"type": "boolean"},
+                    "product_name": {"type": "string"},
                     "ingredients_text": {"type": "string"},
                     "allergens": {
                         "type": "array",
@@ -176,5 +178,7 @@ def combine(llm: dict, d: Dictionary) -> dict:
     rank = {"danger": 0, "caution": 1}
     allergens = sorted(found.values(), key=lambda x: (rank.get(x["level"], 2), x["code"]))
     may = [{"code": c, "name_ko": names[c]} for c in dict.fromkeys(llm.get("may_contain") or []) if c in names]
-    return {"is_ingredient_label": bool(llm.get("is_ingredient_label")), "ingredients_text": text,
+    name = llm.get("product_name") if isinstance(llm.get("product_name"), str) else ""
+    return {"is_ingredient_label": bool(llm.get("is_ingredient_label")), "product_name": name.strip()[:200],
+            "ingredients_text": text,
             "allergens": allergens, "may_contain": may, "unresolved": unresolved}

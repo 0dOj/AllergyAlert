@@ -29,6 +29,7 @@ def fetch_product(conn, report_no: str, barcode: str | None = None) -> dict | No
         "report_no": report_no,
         "barcode": r["barcode"],
         "source": r["source"],
+        "data_source": "public",
         "product_name": r["b_name"] or r["p_name"],
         "maker_name": r["b_maker"] or r["p_maker"],
         "food_type": r["b_type"] or r["p_type"],
