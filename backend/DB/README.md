@@ -31,8 +31,9 @@ Supabase(PostgreSQL)에 식약처 공공데이터와 알레르겐 사전이 들�
 | `allergen_keywords` | 347 | 동의어 303 + 제외어 44. **알레르겐별** 제외어 |
 | `term_rules` | 27 | 복합원재료 17 / 향료 5 / 모호표기 5. 알레르겐과 무관한 전역 규칙. `$` 로 시작하면 접미사 |
 | `user_profile` | - | 단일 사용자. `allergen_ids` 는 jsonb |
-| `scan_history` | - | 조회 이력. `matched` 는 판정 스냅샷(jsonb), 재계산하지 않는다. `owner_id` 는 `auth.users.id` (서버는 항상 값을 넣고 소유자 조건으로만 조회한다) |
+| `scan_history` | - | 조회 이력. `matched` 는 판정 스냅샷(jsonb), 재계산하지 않는다. `owner_id` 는 `auth.users.id` (서버는 항상 값을 넣고 소유자 조건으로만 조회한다). OCR 제품은 `user_product_id` 로 연결 |
 | `member` | - | 로그인 사용자(`owner_id`)가 관리하는 알레르기 대상자. `notes`(200자 이하), `avatar_color`(40자 이하)는 `07_member_profile_fields.sql` 로 추가했고 NULL 허용 |
+| `user_products` | - | 성분표 사진(OCR)으로 등록한 제품. 바코드당 1행(UNIQUE). 공공데이터에 원재료가 없는 바코드만 등록 (`08_user_products.sql`) |
 | `ingest_log` | - | 적재 이력 |
 
 ## 3. 꼭 지킬 규칙
@@ -127,7 +128,7 @@ delete from scan_history where id = :id and owner_id = :owner;
 ## 6. DB를 처음부터 다시 만들기
 
 복구용 절차다 (원본 데이터: `backend/DB/csvgz/*.csv.gz`).
-1. SQL Editor: `backend/DB/sql/01_schema.sql` -> `03_seed.sql` -> `05_roles.sql` (비밀번호 설정 포함)
+1. SQL Editor: `backend/DB/sql/01_schema.sql` -> `03_seed.sql` -> `05_roles.sql` (비밀번호 설정 포함) -> `06_users.sql` -> `07_member_profile_fields.sql` -> `08_user_products.sql`
 2. `python backend/DB/scripts/prepare_data.py`
 3. `python backend/DB/scripts/load_data.py --indexes`
 4. `backend/DB/sql/04_verify.sql` 로 검증

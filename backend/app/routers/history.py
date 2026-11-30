@@ -3,13 +3,14 @@ import uuid
 
 from fastapi import APIRouter, Depends, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 
 from ..auth import CurrentUser, current_user
 from ..barcode import normalize_barcode
 from ..db import get_engine
 from ..deps import get_dictionary
+from ..services import user_products as up
 from ..services.check import build_result
 from ..services.members import NO_ALLERGENS_BODY, get_member, member_problem
 from ..services.profile import get_profile_codes
@@ -18,9 +19,17 @@ router = APIRouter(prefix="/history", tags=["history"])
 
 
 class HistoryIn(BaseModel):
-    report_no: str = Field(max_length=30)
+    """공공데이터 제품은 report_no, OCR 등록 제품은 user_product_id 중 하나만 보낸다."""
+    report_no: str | None = Field(default=None, max_length=30)
+    user_product_id: int | None = None
     barcode: str | None = Field(default=None, max_length=20)
     member_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
+    def _one_target(self):
+        if (self.report_no is None) == (self.user_product_id is None):
+            raise ValueError("report_no 와 user_product_id 중 하나만 보내세요.")
+        return self
 
 
 @router.post("", status_code=201)
@@ -43,7 +52,11 @@ def create_history(body: HistoryIn, user: CurrentUser = Depends(current_user)):
                 return problem
             selected = member["codes"]
         try:
-            result = build_result(conn, body.report_no, barcode, selected, get_dictionary(), member)
+            if body.user_product_id is not None:
+                urow = up.find_user_by_id(conn, body.user_product_id)
+                result = up.build_user_result(urow, selected, get_dictionary(), member) if urow else None
+            else:
+                result = build_result(conn, body.report_no, barcode, selected, get_dictionary(), member)
         except ValueError:
             if member is None:
                 raise
@@ -52,13 +65,14 @@ def create_history(body: HistoryIn, user: CurrentUser = Depends(current_user)):
             return JSONResponse(status_code=404, content={"detail": "제품을 찾을 수 없습니다."})
         row = conn.execute(text(
             "insert into scan_history "
-            "(owner_id, member_id, barcode, report_no, product_name, verdict, matched) "
-            "values (:owner, cast(:mid as uuid), :bc, :rn, :nm, :v, cast(:snap as jsonb)) "
+            "(owner_id, member_id, barcode, report_no, user_product_id, product_name, verdict, matched) "
+            "values (:owner, cast(:mid as uuid), :bc, :rn, :up, :nm, :v, cast(:snap as jsonb)) "
             "returning id, scanned_at"),
             {"owner": user.id, "mid": member["id"] if member else None,
              "bc": result["product"]["barcode"] or barcode, "rn": body.report_no,
+             "up": body.user_product_id,
              "nm": result["product"]["product_name"] or "", "v": result["verdict"],
-             "snap": json.dumps(result, ensure_ascii=False)}).mappings().one()
+             "snap": json.dumps(result, ensure_ascii=False, default=str)}).mappings().one()
     return {"id": row["id"], "scanned_at": row["scanned_at"], **result}
 
 
@@ -66,7 +80,7 @@ def create_history(body: HistoryIn, user: CurrentUser = Depends(current_user)):
 def list_history(member_id: uuid.UUID | None = None, user: CurrentUser = Depends(current_user)):
     """내 이력만 최근순 최대 50건. 각 항목에 구성원(member_id, member_name)이 붙고 삭제된 구성원이면 null.
     member_id 를 주면 그 구성원의 이력만 (남의 id 는 owner_id 조건 때문에 빈 목록)."""
-    sql = ("select h.id, h.barcode, h.report_no, h.product_name, h.verdict, h.scanned_at, "
+    sql = ("select h.id, h.barcode, h.report_no, h.user_product_id, h.product_name, h.verdict, h.scanned_at, "
            "h.member_id, m.name as member_name "
            "from scan_history h left join member m on m.id = h.member_id and m.owner_id = h.owner_id "
            "where h.owner_id = :owner")
